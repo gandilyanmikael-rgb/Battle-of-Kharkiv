@@ -1,0 +1,359 @@
+---
+title: "Civilian Harm in the 2022 Battle of Kharkiv"
+subtitle: "SURVMETH 727 Final Project"
+author: "Mikael Gandilyan"
+date: "December 14, 2026"
+output: pdf_document
+fontsize: 12pt
+fontfamily: mathptmx
+geometry: margin=1in
+urlcolor: blue
+header-includes:
+  - \usepackage{float}
+  - \floatplacement{table}{H}
+  - \usepackage{xurl}
+  - \usepackage{hanging}
+  - \usepackage{sectsty}
+  - \definecolor{navy}{HTML}{1F4F94}
+  - \allsectionsfont{\color{navy}}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+library(tidyverse)
+library(sf)         # spatial data (boundaries)
+
+# Colour scheme for every figure: blue = battles, amber = explosions (ACLED), red = civilian harm (Airwars)
+pal <- c("ACLED: Battles"                    = "#1f4f94",
+         "ACLED: Explosions/Remote violence" = "#b07d00",
+         "Airwars: civilian-harm incidents"  = "#c0262d")
+
+theme_set(theme_minimal())  # same base theme for every figure
+```
+
+```{r load-data}
+airwars <- read_csv("data/airwars_incidents.csv")  # Airwars civilian-harm incidents (scraped)
+acled   <- read_csv("data/acled_kharkiv.csv")      # ACLED events, Kharkiv oblast
+```
+
+```{r prep-stages}
+# Battle stages based on key events (Izium falls Apr 1; Ukrainian counteroffensive early May)
+stage_starts <- ymd(c("2022-02-24", "2022-04-01", "2022-05-01"))
+stage_labels <- c("Stage 1: Assault (Feb 24 - Mar 31)",
+                  "Stage 2: Izium and shelling (Apr 1 - Apr 30)",
+                  "Stage 3: Counteroffensive (May 1 - May 13)")
+
+# Airwars: add a stage column
+airwars <- airwars %>%
+  mutate(stage = cut(date, breaks = c(stage_starts, ymd("2022-05-14")),
+                     labels = stage_labels, right = FALSE))
+
+# ACLED: keep fighting only, and drop every civilian-harm event (Airwars covers civilian harm)
+acled <- acled %>%
+  filter(event_type %in% c("Battles", "Explosions/Remote violence"),
+         is.na(civilian_targeting)) %>%
+  mutate(stage = cut(event_date, breaks = c(stage_starts, ymd("2022-05-14")),
+                     labels = stage_labels, right = FALSE))
+```
+
+# 1. Introduction
+
+## 1.1 Background
+
+Kharkiv is Ukraine’s second-largest city and it lies close to the Russian border. It came under attack on the first day of Russia’s full-scale invasion on February 24, 2022. For nearly three months, Russian forces tried to seize the city while shelling it, the towns, and villages around it. By mid-May, a Ukrainian counteroffensive had pushed them back toward the border. Much of what we know about civilian harm in this battle comes from reports on individual attacks. Less is known about how that harm changed as the fighting itself changed.
+
+## 1.2 Prior work
+
+Amnesty International (2022) investigated 41 Russian strikes on Kharkiv city during the battle, visiting strike sites, interviewing 160 people, and examining weapon fragments. The investigated strikes killed at least 62 civilians and injured more than 196. Most used cluster munitions or unguided rockets fired into residential areas. The investigation also found that Ukrainian forces often operated from residential neighborhoods, putting civilians at risk, but stressed that this did not justify the Russian military’s tendency to conduct indiscriminate strikes. This paper takes a wider view. Rather than examining individual attacks, it looks for patterns across the whole Kharkiv Oblast and compares them with the fighting itself.
+
+## 1.3 Research question and aims
+
+This paper asks how the timing, location, and nature of civilian harm changed across the stages of the 2022 Battle of Kharkiv. The first aim is to compare when and where civilian harm occurred with when and where fighting occurred. The second is to group incidents into types using k-means clustering, and track how the mix of types changed over the battle.
+
+# 2. Methods
+
+## 2.1 Data sources
+
+The paper combines two sources. The first is Airwars, a nonprofit that documents civilian harm in conflict. Airwars lists 201 incidents in Kharkiv oblast between February 24 and May 13, 2022. I collected the list of incidents from the data feed behind Airwars’ public map, then scraped each incident’s page in R using rvest. For each incident, I recorded the date, location, coordinates, number of civilians killed and injured, and type of strike.
+
+The second source is the Armed Conflict Location and Event Data project (ACLED), which records political violence worldwide. I downloaded events for Ukraine over the same period using its Export Tool, then kept only the events in Kharkiv oblast. Region boundaries for the maps come from GADM.
+
+## 2.2 Data processing
+
+ACLED records several kinds of events. I kept only battles and explosions or remote violence, which mostly includes shelling and air strikes, and removed every event that ACLED flagged as civilian targeting. This way, ACLED and Airwars measure fighting and civilian harm respectively, with no overlap. This left 590 ACLED events, which I then divided into three stages based on key events: the initial assault (February 24 to March 31), the period after Russian forces pivoted towards Izium (April 1 to 30), and then Ukrainian counteroffensive (May 1 to 13). Because the stages differ in length, I compare them using weekly averages.
+
+```{r counts}
+# Number of incidents/events used in the analysis, by source
+bind_rows(
+  airwars %>% count(source = "Airwars: civilian-harm incidents"),
+  acled   %>% count(source = paste("ACLED:", event_type))
+) %>%
+  knitr::kable(col.names = c("Source", "Count"), booktabs = TRUE,
+               caption = "Incidents and Events Analysed, Kharkiv Oblast, Feb 24 - May 13, 2022")
+```
+
+## 2.3 Analysis
+
+For the first aim, I counted fighting events and civilian-harm incidents by week and mapped both for each stage. I also measured the share of incidents within 25 km of Kharkiv city.
+
+For the second aim, I grouped the 187 incidents that had both a scraped page and coordinates using k-means clustering. Each incident was described by four features: civilians killed, civilians injured, distance from Kharkiv city, and the number of ACLED fighting events within 10km in the previous week. Because these features were highly skewed, I log-transformed and standardized them before clustering. I then compared the two to eight clusters using the elbow method and silhouette scores, and chose three. Principal component analysis (PCA) was only used to visualize the clusters.
+
+```{r prep-clusters, include = FALSE}
+# Incidents with both a scraped page and coordinates
+inc <- airwars %>%
+  filter(!is.na(assessment), !is.na(latitude)) %>%
+  mutate(killed  = replace_na(civilian_non_combatants_killed_max, 0),                  # blank = none reported
+         injured = replace_na(as.numeric(str_extract(civilians_reported_injured, "\\d+$")), 0))  # "12–19" -> 19
+
+# Points as spatial objects (longitude/latitude)
+inc_sf   <- st_as_sf(inc,   coords = c("longitude", "latitude"), crs = 4326)
+acled_sf <- st_as_sf(acled, coords = c("longitude", "latitude"), crs = 4326)
+city     <- st_sfc(st_point(c(36.23, 49.99)), crs = 4326)                  # Kharkiv city center
+
+# Distance from Kharkiv city center (km)
+inc$dist_city <- as.numeric(st_distance(inc_sf, city)) / 1000
+
+# ACLED fighting events within 10 km of each incident in the previous 7 days (incl. same day)
+dist_km <- matrix(as.numeric(st_distance(inc_sf, acled_sf)) / 1000, nrow = nrow(inc))
+days    <- outer(as.numeric(inc$date), as.numeric(acled$event_date), "-")   # incident date minus event date
+inc$fighting_10km <- rowSums(dist_km <= 10 & days >= 0 & days <= 6)
+
+summary(select(inc, killed, injured, dist_city, fighting_10km))
+```
+
+```{r choose-clusters, fig.height = 3, fig.align = "center"}
+# Log-transform (counts and distances are very skewed), then standardize so all four features count equally
+X <- inc %>%
+  select(killed, injured, dist_city, fighting_10km) %>%
+  mutate(across(everything(), log1p)) %>%
+  scale()
+
+# Fit k-means for 2 to 8 clusters (25 random starts each, keeping the best)
+k_clust <- 2:8
+set.seed(727)
+km_fits <- map(k_clust, \(k) kmeans(X, centers = k, nstart = 25))
+
+# Score each solution: elbow (within-cluster sum of squares) and average silhouette width
+d <- dist(X)
+k_scores <- tibble(
+  k          = k_clust,
+  wss        = map_dbl(km_fits, \(f) f$tot.withinss),
+  silhouette = map_dbl(km_fits, \(f) mean(cluster::silhouette(f$cluster, d)[, "sil_width"]))
+)
+
+# Elbow and silhouette plots, one panel each
+k_scores %>%
+  pivot_longer(-k, names_to = "metric") %>%
+  mutate(metric = recode(metric, wss = "Within-cluster sum of squares",
+                                 silhouette = "Average silhouette width")) %>%
+  ggplot(aes(k, value)) +
+  geom_line() +
+  geom_point() +
+  facet_wrap(~ metric, scales = "free_y") +
+  scale_x_continuous(breaks = k_clust) +
+  labs(title = "Figure 1. Choosing the number of clusters",
+       x = "Number of clusters (k)", y = NULL)
+```
+
+# 3. Results
+
+## 3.1 Timing
+
+Fighting more intense over the battle (Figure 2). Bombardment rose from about 20 events a week during the initial assault to about 51 during the counterattack. Civilian-harm incidents stayed steady, at about 17.5 a week in Stages 1 and 2 and 19.4 in Stage 3. The worst week for civilians was the first, with 25 incidents. The final week in Figure 2 covers only May 12 to 13, so its drop does not reflect a real, substantive decline.
+
+```{r fig1-timeline, fig.height = 4.5, fig.align = "center"}
+# Weekly counts; weeks start on Thursday to line up with the invasion date (Feb 24)
+weekly <- bind_rows(
+  acled %>%
+    count(week = floor_date(event_date, "week", week_start = 4),
+          series = paste("ACLED:", event_type)),
+  airwars %>%
+    count(week = floor_date(date, "week", week_start = 4),
+          series = "Airwars: civilian-harm incidents")
+)
+
+# All three lines on one graph with one y-axis
+ggplot(weekly, aes(week, n, colour = series)) +
+  geom_line() +
+  geom_point() +
+  geom_vline(xintercept = stage_starts[-1], linetype = "dashed", colour = "grey50") +
+  annotate("text", x = stage_starts, y = Inf, label = c("Stage 1", "Stage 2", "Stage 3"),
+           hjust = -0.1, vjust = 1.5, size = 3, colour = "grey30") +   # stage labels
+  scale_colour_manual(values = pal) +                                  # project colours
+  labs(title = "Figure 2. Weekly fighting events and civilian-harm incidents",
+       x = NULL, y = "Count per week", colour = NULL) +
+  theme(legend.position = "bottom")
+```
+
+## 3.2 Location
+
+Civilian harm was more concentrated around Kharkiv city than fighting was, in every stage (Figure 3). During the initial assault, most incidents occurred near the city, while fighting was more spread out.
+
+In Stage 2, ground fighting moved south toward Izium, but about half of the incidents were still near Kharkiv. By the time of the counterattack, harm had spread out across the region. The deadliest incident was the collapse of an apartment building on Izium on March 9, which killed between 44 and 54 people. Incidents also became less deadly over time, from about 3 deaths per incident in Stage 1 to fewer than 1 during the Ukrainian counteroffensive.
+
+```{r prep-map}
+# Ukraine boundaries from GADM (downloads once into data/, then reads from disk)
+oblasts   <- st_as_sf(geodata::gadm("UKR", level = 1, path = "data"))   # all oblasts
+districts <- st_as_sf(geodata::gadm("UKR", level = 2, path = "data")) %>%
+  filter(str_detect(NAME_1, "^Khark"))                                   # Kharkiv's districts
+kharkiv   <- filter(oblasts, str_detect(NAME_1, "^Khark"))               # Kharkiv oblast outline
+
+# Landmarks for orientation
+cities <- tibble(name = c("Kharkiv", "Izium"),
+                 lon  = c(36.23, 37.26),
+                 lat  = c(49.99, 49.21))
+
+# Blank killed counts mean none were reported
+airwars_map <- airwars %>%
+  mutate(killed = replace_na(civilian_non_combatants_killed_max, 0))
+```
+
+```{r fig2-maps, fig.height = 4.5, fig.align = "center"}
+ggplot() +
+  geom_sf(data = oblasts, fill = "grey90", colour = "white") +                       # neighbouring oblasts
+  geom_sf(data = districts, fill = "#f7f4ee", colour = "grey75", linewidth = 0.2) +  # Kharkiv districts
+  geom_sf(data = kharkiv, fill = NA, colour = "grey25", linewidth = 0.6) +           # oblast outline
+  geom_point(data = acled, aes(longitude, latitude, colour = paste("ACLED:", event_type)),
+             size = 0.8, alpha = 0.5) +
+  geom_point(data = airwars_map, aes(longitude, latitude, size = killed,
+                                     colour = "Airwars: civilian-harm incidents"),
+             alpha = 0.6, na.rm = TRUE) +
+  geom_text(data = cities, aes(lon, lat, label = name), size = 3, fontface = "bold") +
+  facet_wrap(~ stage, labeller = label_wrap_gen(25)) +
+  scale_colour_manual(values = pal) +
+  scale_size(range = c(1, 6)) +
+  coord_sf(xlim = c(34.7, 38.4), ylim = c(48.4, 50.6), datum = NA) +
+  labs(title = "Figure 3. Fighting events and civilian-harm incidents by stage",
+       x = NULL, y = NULL, colour = NULL, size = "Civilians killed") +
+  theme(legend.position = "bottom", legend.box = "vertical",
+        axis.text = element_blank())
+```
+
+## 3.3 Nature of harm
+
+The clustering produced three types of incidents (Table 2). The smallest group was mass-casualty strikes on Kharkiv: incidents close to the city that typically injured over a dozen people. The largest group was small incidents near active fighting, typically with one person killed or injured. The third group was small incidents away from any recorded fighting, typically more than 40km from the city. The clusters were distinct but overlapped somewhat (average silhouette width of about 0.30).
+
+```{r final-clusters}
+# Final model: k = 3
+km_final    <- km_fits[[match(3, k_clust)]]
+inc$cluster <- factor(km_final$cluster)
+
+# Typical incident in each cluster (medians, on the original scale)
+inc %>%
+  group_by(cluster) %>%
+  summarise(incidents       = n(),
+            killed          = median(killed),
+            injured         = median(injured),
+            km_from_city    = round(median(dist_city)),
+            fighting_nearby = median(fighting_10km)) %>%
+  knitr::kable(col.names = c("Cluster", "Incidents", "Killed", "Injured",
+                             "Kilometers from city", "Fighting nearby"),
+               booktabs = TRUE,
+               caption = "Median values of each feature by cluster (k = 3)")
+```
+
+Mass-casualty strikes made up about a fifth of incidents in Stages 1 and 2, and none in Stage 3 (Figure 4). In Stage 3, small incidents near fighting grew to 60% of incidents. Incidents away from recorded fighting stayed at about 40% in every stage.
+
+```{r fig-clusters, fig.height = 4, fig.align = "center"}
+# Readable labels and colours for the three clusters (red highlights mass-casualty strikes)
+cluster_labels <- c("1" = "Mass-casualty strikes on Kharkiv",
+                    "2" = "Small incidents near active fighting",
+                    "3" = "Incidents away from recorded fighting")
+cluster_cols <- setNames(c("#c0262d", "#4d5560", "#8a929c"), cluster_labels)
+
+# Share of each stage's incidents in each cluster (keep zero counts, e.g. cluster 1 in Stage 3)
+cluster_shares <- inc %>%
+  count(stage, cluster, .drop = FALSE) %>%
+  group_by(stage) %>%
+  mutate(share = n / sum(n)) %>%
+  ungroup() %>%
+  mutate(cluster = factor(cluster_labels[as.character(cluster)], levels = cluster_labels))
+
+# One stacked bar per stage; mass-casualty strikes at the bottom for easy comparison
+ggplot(cluster_shares, aes(stage, share, fill = cluster)) +
+  geom_col(width = 0.6, position = position_stack(reverse = TRUE)) +
+  geom_text(aes(label = ifelse(share > 0, scales::percent(share, accuracy = 1), "")),
+            position = position_stack(vjust = 0.5, reverse = TRUE), colour = "white", size = 3.5) +
+  scale_x_discrete(labels = c("Stage 1\nAssault", "Stage 2\nIzium and shelling", "Stage 3\nCounteroffensive")) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = cluster_cols) +
+  labs(title = "Figure 4. Types of incidents by stage",
+       x = NULL, y = "Share of incidents in stage", fill = NULL) +
+  theme(legend.position = "bottom", legend.direction = "vertical")
+```
+
+In the PCA plot (Figure 5), the first component separates incidents by location and the second by severity, combining the killed and injured counts. Mass-casualty strikes sit apart at the top, while the two smaller groups overlap in the middle.
+
+```{r fig-cluster-pca, fig.height = 4, fig.align = "center"}
+# PCA on the same logged, standardized features used for clustering
+pca <- prcomp(X)
+
+# Component directions are arbitrary: flip PC2 if needed so that higher = more civilians killed and injured
+if (pca$rotation["killed", "PC2"] < 0) {
+  pca$rotation[, "PC2"] <- -pca$rotation[, "PC2"]
+  pca$x[, "PC2"]        <- -pca$x[, "PC2"]
+}
+pct <- round(100 * summary(pca)$importance[2, 1:2])   # % of variance on PC1 and PC2
+
+# Incident positions on the first two components, with their cluster
+scores <- as_tibble(pca$x[, 1:2]) %>%
+  mutate(cluster = factor(cluster_labels[as.character(inc$cluster)], levels = cluster_labels))
+
+# Feature arrows (loadings)
+loadings <- as_tibble(pca$rotation[, 1:2], rownames = "feature") %>%
+  mutate(feature = recode(feature, killed = "Killed", injured = "Injured",
+                          dist_city = "Distance from city", fighting_10km = "Fighting nearby"))
+
+# Where each feature label sits relative to its arrow tip (avoids overlaps and clipping)
+loadings <- loadings %>%
+  mutate(hjust = case_when(feature == "Killed"             ~ 0,
+                           feature == "Injured"            ~ 1,
+                           feature == "Distance from city" ~ 1,
+                           TRUE                            ~ 0),
+         vjust = case_when(feature %in% c("Killed", "Injured") ~ -0.5,   # above the upward arrows
+                           feature == "Distance from city"     ~ 1.8,
+                           TRUE                                ~ 1.4))
+
+ggplot(scores, aes(PC1, PC2, colour = cluster)) +
+  geom_point(alpha = 0.7, size = 2) +
+  geom_segment(data = loadings, aes(x = 0, y = 0, xend = PC1 * 3, yend = PC2 * 3),
+               inherit.aes = FALSE, colour = "grey30", arrow = arrow(length = unit(0.15, "cm"))) +
+  geom_text(data = loadings, aes(PC1 * 3, PC2 * 3, label = feature, hjust = hjust, vjust = vjust),
+            inherit.aes = FALSE, size = 3, colour = "grey20") +
+  scale_colour_manual(values = cluster_cols) +
+  scale_x_continuous(expand = expansion(mult = 0.1)) +
+  labs(title = "Figure 5. Incident clusters on the first two principal components",
+       x = paste0("Principal component 1 (", pct[1], "%)"),
+       y = paste0("Principal component 2 (", pct[2], "%)"), colour = NULL) +
+  theme(legend.position = "right")
+```
+
+# 4. Discussion
+
+## 4.1 Answer to the research question
+
+Civilian harm in the Battle of Kharkiv did not simply follow the fighting. As bombardment more than doubled, documented incidents stayed steady. Harm was more concentrated around Kharkiv city than the fighting was, even after the main ground battle moved south, though it spread out by the final stage. The kind of harm also changed as mass-casualty strikes on the city disappeared during the counteroffensive, leaving mostly small incidents.
+
+## 4.2 Implications
+
+These patterns point to three possible lessons. First, the end of mass-casualty strikes lines up with the counteroffensive. Amnesty International (2022) reports that shelling of the city eased in early May, and Stepanenko and Kagan (2022) assess that Russian forces withdrew from their positions around the city by mid-May. This study cannot show the cause, but if distance was the reason, pushing the front line away from a city also protects the civilians living there. Second, Kharkiv stayed exposed even after the main ground fight moved to Izium during the second stage. Cities near the border, such as Kharkiv city, may need shelters, warning systems, and air defense even when the front is elsewhere. Third, most incidents were small but came from two different situations, which were near active fighting and far from it. These call for different protection. Civilians residing in residential areas near the front need cleared, safe routes out when liberated. Farther away, towns need air defense and early warning because they are vulnerable to strikes despite their lesser proximity.
+
+## 4.3 Limitations
+
+This study has several limitations. Airwars records only documented incidents, and reporting may be more complete in Kharkiv city than in rural areas. Nine incident pages could not be scraped, and five incidents had no coordinates. Removing ACLED's civilian-targeting events kept the two sources separate, but it also dropped some strikes from the fighting measure. Stage 3 covers only 13 days, and the clusters overlap somewhat. Finally, the analysis shows how patterns changed over time, not what caused them.
+
+# References
+
+\hangpara{0.5in}{1}Airwars. n.d. “Russian Military in Ukraine.” Civilian harm incident data. Accessed December 2026. <https://airwars.org/data/conflicts/russian-military-in-ukraine>.
+
+\hangpara{0.5in}{1}Amnesty International. 2022. *“Anyone Can Die at Any Time”: Indiscriminate Attacks by Russian Forces in Kharkiv, Ukraine*. Index EUR 50/5682/2022. London: Amnesty International. <https://www.amnesty.org/en/latest/research/2022/06/anyone-can-die-at-any-time-kharkiv/>.
+
+\hangpara{0.5in}{1}GADM. 2022. *GADM Database of Global Administrative Areas*, version 4.1. <https://gadm.org>.
+
+\hangpara{0.5in}{1}Raleigh, Clionadh, Roudabeh Kishi, and Andrew Linke. 2023. “Political Instability Patterns Are Obscured by Conflict Dataset Scope Conditions, Sources, and Coding Choices.” *Humanities and Social Sciences Communications* 10: 74. <https://doi.org/10.1057/s41599-023-01559-4>.
+
+\hangpara{0.5in}{1}Stepanenko, Kateryna, and Frederick W. Kagan. 2022. “Russian Offensive Campaign Assessment, May 13, 2022.” Institute for the Study of War. <https://understandingwar.org/backgrounder/russian-offensive-campaign-assessment-may-13>.
+
+\vspace{1em}
+
+The code and replication materials for this project are available on GitHub at <https://github.com/gandilyanmikael-rgb>
